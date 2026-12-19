@@ -1,1 +1,126 @@
+name: Test Attendance Report
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  verify-report:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Verify CSV and ZKTeco G2 .dat report generation and formulas
+        run: |
+          python - <<'EOF'
+          import os
+          import openpyxl
+          import attendance_report
+
+          employees_arg = "employees.csv" if os.path.exists("employees.csv") else "employees.csv"
+
+          fixtures = [
+              ("sample_attendance.csv", "test_csv_summary.xlsx"),
+              ("tests/fixtures/sample_zk_g2.dat", "test_dat_summary.xlsx"),
+          ]
+
+          for input_path, output_path in fixtures:
+              attendance_report.generate_report(
+                  input_file=input_path,
+                  output_file=output_path,
+                  employees_file=employees_arg,
+              )
+
+              wb = openpyxl.load_workbook(output_path, data_only=False)
+              sheets = wb.sheetnames
+              print(f"{input_path} -> sheets: {sheets}")
+
+              assert "Summary" in sheets, f"Missing Summary sheet for {input_path}"
+              assert "Daily Punches" in sheets, f"Missing Daily Punches sheet for {input_path}"
+              assert "Pointage 1-15" in sheets, f"Missing Pointage 1-15 sheet for {input_path}"
+              pointage_sheets = [name for name in sheets if name.startswith("Pointage ")]
+              assert any(name.startswith("Pointage 16-") for name in pointage_sheets), (
+                  f"Missing second bi-weekly Pointage sheet for {input_path}"
+              )
+
+              summary_ws = wb["Summary"]
+              assert summary_ws.max_row >= 2, f"Summary sheet has no data rows for {input_path}"
+
+              for sheet_name in pointage_sheets:
+                  ws = wb[sheet_name]
+                  headers = [cell.value for cell in ws[1]]
+                  total_p_col = headers.index("Total P") + 1
+                  total_a_col = headers.index("Total A") + 1
+                  first_day_col = 4
+                  last_day_col = total_p_col - 1
+
+                  assert ws.max_row >= 3, f"{sheet_name} missing employee or TOTAL row"
+                  totals_row = ws.max_row
+
+                  assert ws.cell(row=totals_row, column=1).value == "TOTAL", (
+                      f"{sheet_name} bottom row missing TOTAL label"
+                  )
+
+                  for row_idx in range(2, totals_row):
+                      p_formula = str(ws.cell(row=row_idx, column=total_p_col).value or "")
+                      a_formula = str(ws.cell(row=row_idx, column=total_a_col).value or "")
+                      assert p_formula.startswith("=COUNTIF(") and '"P"' in p_formula, (
+                          f"{sheet_name} row {row_idx} Total P formula invalid: {p_formula}"
+                      )
+                      assert a_formula.startswith("=COUNTIF(") and '"A"' in a_formula, (
+                          f"{sheet_name} row {row_idx} Total A formula invalid: {a_formula}"
+                      )
+
+                  for col_idx in range(first_day_col, last_day_col + 1):
+                      day_formula = str(ws.cell(row=totals_row, column=col_idx).value or "")
+                      assert day_formula.startswith("=COUNTIF(") and '"P"' in day_formula, (
+                          f"{sheet_name} col {col_idx} TOTAL formula invalid: {day_formula}"
+                      )
+
+                  footer_p = str(ws.cell(row=totals_row, column=total_p_col).value or "")
+                  footer_a = str(ws.cell(row=totals_row, column=total_a_col).value or "")
+                  assert footer_p.startswith("=SUM("), f"{sheet_name} footer Total P not SUM: {footer_p}"
+                  assert footer_a.startswith("=SUM("), f"{sheet_name} footer Total A not SUM: {footer_a}"
+
+          dat_wb = openpyxl.load_workbook("test_dat_summary.xlsx", data_only=False)
+          punches_ws = dat_wb["Daily Punches"]
+          headers = [cell.value for cell in punches_ws[1]]
+          user_idx = headers.index("user_id") + 1
+          date_idx = headers.index("date") + 1
+          count_idx = headers.index("punch_count") + 1
+
+          matching_rows = [
+              row for row in punches_ws.iter_rows(min_row=2, values_only=True)
+              if str(row[user_idx - 1]) == "101" and str(row[date_idx - 1]).startswith("2026-12-01")
+          ]
+          assert len(matching_rows) == 1, f"Expected 1 collapsed row for user 101 on 2026-12-01, got {matching_rows}"
+          assert matching_rows[0][count_idx - 1] == 2, "Expected punch_count == 2 for morning/evening punches"
+          EOF
+
+      - name: Upload generated Excel report artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: attendance-report-workbooks
+          path: |
+            test_csv_summary.xlsx
+            test_dat_summary.xlsx
+          if-no-files-found: ignore
+          retention-days: 14
 
